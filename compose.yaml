@@ -1,0 +1,46 @@
+name: agent-sandbox-port-forward
+
+services:
+  agent-sandbox-port-forward:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agent-sandbox-port-forward:local
+    container_name: agent-sandbox-port-forward
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      LAN_IP: ${LAN_IP:-192.168.0.25}
+      UPSTREAM_HOST: ${UPSTREAM_HOST:-codecontainer}
+      RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-5}
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      br0:
+        ipv4_address: ${LAN_IP:-192.168.0.25}
+      codecontainer-local: {}
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  br0:
+    external: true
+  codecontainer-local:
+    external: true

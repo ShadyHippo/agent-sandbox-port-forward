@@ -123,57 +123,154 @@ host network, no extra capabilities. The image is based on
 `alpine:3.22.2` with `nftables`, `iproute2` and `musl-utils` installed
 explicitly, and runs as root with only `NET_ADMIN`.
 
-## Deploy on Tower
+## Deploy on Tower (as a service in the CodeContainer compose project)
 
-On the host, the repo is wherever the projects share is mounted — for this
-CodeContainer setup, `~/Projects` in the container is the host’s projects
-share, so the host path is typically `/mnt/user/Projects/agent-sandbox-port-forward`.
-Use the actual host path.
+On Tower this is an **additional service in the existing CodeContainer Compose
+project**, alongside `codecontainer`, `code-relay` and `hermes-model-relay`:
+
+```
+/mnt/user/appdata/docker_projects/CodeContainer/
+  compose.yaml
+  compose.override.yaml
+```
+
+Do **not** start this repo's own `compose.yaml` on Tower as a second stack; that
+file is only a standalone example for other hosts (see the bottom of this
+section).
+
+This checkout lives on the host at the projects share (typically
+`/mnt/user/Projects/agent-sandbox-port-forward`) but is only needed there to
+edit the README/tests or build locally. The host compose pulls the published
+image.
+
+### 1. Make the image pullable
+
+While the GHCR package is private, log in on Tower with a token that has
+`read:packages`:
 
 ```bash
-cd /path/to/agent-sandbox-port-forward
+docker login ghcr.io -u ShadyHippo
+```
 
-# 1. Prerequisites
+Once the package is public, no login is needed.
+
+### 2. Check prerequisites and free the address
+
+```bash
+cd /mnt/user/appdata/docker_projects/CodeContainer
+
+# Existing network keys in this project (expect codecontainer-local, intranet, ...)
+docker compose config --format json | jq '.networks | keys'
+
+# br0 must be the existing ipvlan L2 network
 docker network inspect br0 | jq '.[0] | {Driver, IPAM: .IPAM.Config, Options}'
-docker network inspect codecontainer-local | jq '.[0] | {Name, Driver, IPAM: .IPAM.Config}'
 docker inspect codecontainer --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}'
 
-# 2. Make sure the LAN IP is free before attaching (arping -D exits 0 if free)
+# Make sure .25 is free and outside DHCP before attaching
 command -v arping >/dev/null && { arping -D -I br0 -c 3 192.168.0.25; echo "arping exit=$?"; }
 docker network inspect br0 --format '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{"\n"}}{{end}}'
+```
 
-# 3. Optional local settings (defaults work without this)
-cp .env.example .env
-# edit LAN_IP / UPSTREAM_HOST / RECONCILE_INTERVAL if needed
+Back up the compose files first:
 
-# 4. Validate and start
-#    Option A: use the published GHCR image (after it is public, or after
-#    `docker login ghcr.io` while it is private)
-docker compose pull
-docker compose up -d
+```bash
+TS=$(date +%Y%m%d-%H%M%S)
+mkdir -p "backups/$TS"
+cp -a compose.yaml compose.override.yaml "backups/$TS/"
+```
 
-#    Option B: build from this checkout
+### 3. Add the service and the `br0` network
+
+Put this service under `services:` in `compose.yaml` or `compose.override.yaml`
+(whichever is your host-specific file):
+
+```yaml
+  agent-sandbox-port-forward:
+    image: ghcr.io/shadyhippo/agent-sandbox-port-forward:latest
+    container_name: agent-sandbox-port-forward
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 10s
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      LAN_IP: 192.168.0.25
+      UPSTREAM_HOST: codecontainer
+      RECONCILE_INTERVAL: "5"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      codecontainer-local: {}
+      br0:
+        ipv4_address: 192.168.0.25
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+```
+
+Use the existing network key for the CodeContainer bridge (confirmed in step 2;
+normally `codecontainer-local`). Under the top-level `networks:` mapping, add
+`br0` as external if it is not already declared there:
+
+```yaml
+networks:
+  br0:
+    external: true
+```
+
+- No `build:` section; use the published image.
+- No `ports:` section; the LAN address comes from `br0`.
+- Do **not** add `br0` to `codecontainer`, `code-relay`, `hermes-model-relay`
+  or any other service.
+
+### 4. Start only the new service
+
+```bash
+cd /mnt/user/appdata/docker_projects/CodeContainer
+
 docker compose config -q
-docker compose up -d --build
+docker compose config --format json \
+  | jq '.services["agent-sandbox-port-forward"].networks, .services["codecontainer"].networks'
 
-# 5. Watch it program the rules
+docker compose pull agent-sandbox-port-forward
+docker compose up -d --no-deps agent-sandbox-port-forward
+
 docker ps --filter name=agent-sandbox-port-forward
 docker logs -f agent-sandbox-port-forward
 ```
 
-The Compose file uses `ghcr.io/shadyhippo/agent-sandbox-port-forward:latest`
-and also has a `build:` section, so `up --build` rebuilds and tags it locally
-while `pull` uses the registry image. Published tags: `latest` and version tags
-such as `v0.1.0`.
-
-Expected first log lines:
+`--no-deps` and the explicit service name mean `codecontainer`, `code-relay`
+and Hermes are not recreated. Expected first log lines:
 
 ```text
 ... starting: LAN_IP=192.168.0.25 UPSTREAM_HOST=codecontainer interval=5s table=agent_sandbox
-... programmed all-port IPv4 DNAT 192.168.0.25 -> 172.28.0.2 (masqueraded)
+... programmed all-port IPv4 DNAT on eth0: 192.168.0.25 -> 172.28.0.2 (masqueraded)
 ```
 
 `docker ps` should show `healthy` after the start period.
+
+### Standalone `compose.yaml` (other hosts only)
+
+The `compose.yaml` in this repo defines a separate project named
+`agent-sandbox-port-forward` using the same external `br0` and
+`codecontainer-local` networks. It is for hosts that do not already have a
+CodeContainer compose project; it is **not** used by the CodeContainer stack on
+Tower. If you accidentally started it on Tower, remove that separate stack with
+`cd /mnt/user/Projects/agent-sandbox-port-forward && docker compose down` and
+follow the integration steps above.
 
 ### Caddy / NPM note
 
@@ -339,15 +436,25 @@ RECONCILE_INTERVAL=5
 
 ## Rollback
 
+When deployed as part of the CodeContainer stack, stop and remove only the
+gateway container, then remove its service block (and the `br0` declaration if
+it was added only for this service) from the CodeContainer compose files:
+
+```bash
+cd /mnt/user/appdata/docker_projects/CodeContainer
+docker compose rm -s -f agent-sandbox-port-forward
+```
+
+No host rules, CodeContainer settings, or other containers are touched. The
+pulled image remains until removed with
+`docker image rm ghcr.io/shadyhippo/agent-sandbox-port-forward:latest`.
+
+If you used the standalone `compose.yaml` on another host instead:
+
 ```bash
 cd /path/to/agent-sandbox-port-forward
 docker compose down
 ```
-
-This removes only this container and its network endpoints. No host rules,
-CodeContainer settings, or other containers are touched. The pulled/built
-image remains until removed with
-`docker image rm ghcr.io/shadyhippo/agent-sandbox-port-forward:latest`.
 
 ## Repository layout
 

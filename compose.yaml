@@ -5,7 +5,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: agent-sandbox-port-forward:local
+      args:
+        VERSION: "0.1.0"
+    image: ghcr.io/shadyhippo/agent-sandbox-port-forward:latest
     container_name: agent-sandbox-port-forward
     restart: unless-stopped
     init: true

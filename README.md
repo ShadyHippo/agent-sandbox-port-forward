@@ -36,20 +36,26 @@ The container joins two external Docker networks:
 It runs entirely in its own network namespace. On startup, and every
 `RECONCILE_INTERVAL` seconds afterward, it:
 
-1. Confirms `LAN_IP` is assigned to one of its interfaces.
+1. Finds the non-loopback interface that currently holds `LAN_IP`.
 2. Resolves `UPSTREAM_HOST` (`codecontainer`) through Docker DNS and picks the
-   first IPv4 address.
+   first usable IPv4 address (`getent ahostsv4`, falling back to filtering
+   `getent hosts`).
 3. Installs (or repairs) one nftables table, `ip agent_sandbox`:
 
 ```nft
 table ip agent_sandbox {
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
-		ip daddr 192.168.0.25 dnat ip to 172.28.0.2
+		iifname "eth0" ip daddr 192.168.0.25 dnat ip to 172.28.0.2
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
 		ip daddr 172.28.0.2 ct status dnat masquerade
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iifname "lo" accept
+		ct state established,related accept
 	}
 	chain forward {
 		type filter hook forward priority filter; policy drop;
@@ -59,6 +65,9 @@ table ip agent_sandbox {
 }
 ```
 
+- `iifname` scopes translation to the interface holding `LAN_IP`, so traffic
+  arriving from the internal bridge addressed to `LAN_IP` is not bounced back
+  into CodeContainer.
 - No `-p tcp`/`-p udp` match: the DNAT rule covers IPv4 TCP, UDP, ICMP, etc.,
   and every destination port. The port number is not rewritten.
 - **MASQUERADE is required** so replies from CodeContainer come back through
@@ -68,27 +77,51 @@ table ip agent_sandbox {
 - The forward chain has a `drop` policy. Only replies for an existing flow and
   newly DNAT’d flows to the upstream are allowed through. This container is not
   a general router.
+- The input chain drops new traffic to the gateway itself, except loopback and
+  established/related replies, and both healthchecks verify it explicitly. The
+  container has no listeners and has no management port; `docker exec` is the
+  only way in. SSH/SFTP access at `192.168.0.25:22` goes through DNAT to
+  CodeContainer, not to this container.
+- Rule replacement is atomic: `table ip agent_sandbox`, `delete table ip
+  agent_sandbox` and the full definition are sent in one `nft -f` batch, so
+  there is no unfiltered window and the table is recreated before the
+  transaction commits.
 - If `codecontainer` gets a new IP, or someone flushes the table, the reconcile
   loop repairs the rules within one interval.
+- If no usable upstream exists (DNS failure, invalid address, or the upstream
+  resolves to the gateway itself) or `LAN_IP` is missing, the table is removed
+  so stale DNAT rules do not keep pointing at an old address. New connections
+  fail closed until a valid upstream returns.
 
 No host iptables rules, no User Script, and no host network-namespace changes
-are needed for ingress; Docker restart policy handles persistence across
-reboots.
+are needed for ingress. Persistence comes from the container’s
+`restart: unless-stopped` policy, provided the Docker service starts at boot
+(Unraid’s Docker autostart) and the container was not manually stopped before
+the reboot.
 
 ## Requirements
 
 - Docker Engine with Compose v2 on the host (Unraid in this deployment).
 - Existing external Docker networks:
   - `br0` — ipvlan L2 with `192.168.0.0/24`, gateway `192.168.0.1`, parent `br0`.
-  - `codecontainer-local` — the bridge network shared with CodeContainer.
+    If it does not exist yet (it does in this CodeContainer deployment):
+    `docker network create -d ipvlan --subnet=192.168.0.0/24 --gateway=192.168.0.1 -o parent=br0 -o ipvlan_mode=l2 br0`.
+  - `codecontainer-local` — the bridge network shared with CodeContainer. Do not
+    create this one manually; it belongs to the CodeContainer stack.
 - `LAN_IP` (`192.168.0.25` by default) free on the LAN, not in the DHCP pool,
-  and not assigned to another container.
-- Kernel support for nftables NAT, conntrack, masquerade, and IPv4 forwarding.
-  Standard Unraid kernels have these.
+  and not assigned to another container. Remove any earlier Caddy/NPM claim on
+  that address first.
+- Kernel support for nftables NAT, conntrack, masquerade, and IPv4 forwarding:
+  `nf_tables`, `nft_nat`, `nft_masq`, `nft_ct`, `nf_conntrack`. These are
+  normally already loaded by Docker on Unraid. If `nft` fails with
+  `No such file or directory`, load them on the host
+  (`modprobe nf_tables nft_nat nft_masq nft_ct`) and retry.
 
 The container needs `NET_ADMIN` in its own network namespace for nftables and
 the forwarding sysctl. It needs nothing else: no Docker socket, no volumes, no
-host network, no extra capabilities.
+host network, no extra capabilities. The image is based on
+`alpine:3.22.2` with `nftables`, `iproute2` and `musl-utils` installed
+explicitly, and runs as root with only `NET_ADMIN`.
 
 ## Deploy on Tower
 
@@ -114,6 +147,12 @@ cp .env.example .env
 # edit LAN_IP / UPSTREAM_HOST / RECONCILE_INTERVAL if needed
 
 # 4. Validate and start
+#    Option A: use the published GHCR image (after it is public, or after
+#    `docker login ghcr.io` while it is private)
+docker compose pull
+docker compose up -d
+
+#    Option B: build from this checkout
 docker compose config -q
 docker compose up -d --build
 
@@ -121,6 +160,11 @@ docker compose up -d --build
 docker ps --filter name=agent-sandbox-port-forward
 docker logs -f agent-sandbox-port-forward
 ```
+
+The Compose file uses `ghcr.io/shadyhippo/agent-sandbox-port-forward:latest`
+and also has a `build:` section, so `up --build` rebuilds and tags it locally
+while `pull` uses the registry image. Published tags: `latest` and version tags
+such as `v0.1.0`.
 
 Expected first log lines:
 
@@ -135,11 +179,20 @@ Expected first log lines:
 
 - Do **not** attach `code-relay` (or any other container) to `192.168.0.25`.
   This gateway owns that address; two endpoints on the same ipvlan address
-  conflict.
+  conflict. If an older Caddy relay currently holds `192.168.0.25`, stop it
+  first; this repo does not modify other containers.
 - Keep `code-relay` on `intranet` + `codecontainer-local` if NPM still proxies
   `https://t3code.datahippo.top` through `code-relay:8080`. Do not apply the
   earlier plan to put `code-relay` on `br0` — this gateway supersedes that LAN
   leg.
+- This is layer-4 passthrough, not a reverse proxy. If Caddy was terminating
+  TLS, setting `X-Forwarded-Proto`, serving HTTP-only backends, or doing any
+  other HTTP-level behavior on a LAN port, that behavior does **not** move with
+  it. LAN traffic to `192.168.0.25:3773` is plain HTTP; `192.168.0.25:443` is
+  dead unless something inside CodeContainer itself speaks TLS on 443. NPM
+  still terminates TLS for `https://t3code.datahippo.top`.
+- Ensure any existing Caddy/NPM/IPv4 claim on `192.168.0.25` is removed before
+  starting the gateway, and keep `.25` outside the DHCP pool.
 - NPM, `hermes-model-relay`, and Hermes need no changes.
 
 ## What works
@@ -231,10 +284,21 @@ isolation, not a health failure.
 - **Client IPs are hidden by MASQUERADE.** CodeContainer sees the gateway’s
   `codecontainer-local` address. Do not rely on source-IP allowlists inside
   the sandbox for LAN clients; use application auth/T3 auth.
-- **IPv4 only.** IPv6 and layer-2 protocols are not forwarded. ICMP to
-  `192.168.0.25` is DNAT’d to CodeContainer along with everything else.
+- **IPv4 only.** IPv6 and layer-2 protocols are not forwarded. Do not enable
+  IPv6 on the ipvlan network for this container. ICMP to `192.168.0.25` from
+  the LAN is DNAT’d to CodeContainer along with everything else.
+- **Routing to `.25` equals LAN access.** Do not add a router port-forward, VPN
+  route, or reverse proxy that makes `192.168.0.25` reachable from a wider
+  network unless you intend all-port access from there. Clients outside
+  `192.168.0.0/24` also depend on the ipvlan network’s gateway for the return
+  path.
+- **Docker DNS/aliases are a trust input.** The gateway forwards to whichever
+  unicast IPv4 `UPSTREAM_HOST` resolves to; guard who can change container names
+  and network aliases on the Docker host.
 - The forward chain drops non-DNAT traffic. The container is not a router for
-  any other source or destination.
+  any other source or destination. DNAT is scoped to the interface holding
+  `LAN_IP`, so bridge-side traffic to `LAN_IP` is not bounced back into
+  CodeContainer.
 
 ## Configuration
 
@@ -250,9 +314,11 @@ RECONCILE_INTERVAL=5
   DNAT match. Change it in one place; it must be free and outside DHCP.
 - `UPSTREAM_HOST` is resolved over Docker DNS. The gateway must share a network
   with it; by default that is `codecontainer-local`. The upstream port is
-  always the original destination port.
-- `RECONCILE_INTERVAL` is in seconds. The loop detects an upstream IP change
-  or removed nftables table.
+  always the original destination port. If the name ever has multiple IPv4
+  addresses, the lowest address in sorted order is used consistently; use a
+  single-address name for an upstream.
+- `RECONCILE_INTERVAL` is in seconds (positive integer). The loop detects an
+  upstream IP change or removed nftables table.
 - If the Docker networks have different names, edit the `networks:` keys and
   external names in `compose.yaml`.
 
@@ -260,8 +326,10 @@ RECONCILE_INTERVAL=5
 
 | Symptom | Check |
 |---|---|
-| Log repeats `waiting for 192.168.0.25 to be assigned...` | The ipvlan endpoint did not get the address. `docker exec agent-sandbox-port-forward ip -4 -o addr show`; confirm `br0` is ipvlan L2 and `.25` is free. |
+| Log repeats `waiting for 192.168.0.25 to be assigned to a non-loopback interface` | The ipvlan endpoint did not get the address. `docker exec agent-sandbox-port-forward ip -4 -o addr show`; confirm `br0` is ipvlan L2 and `.25` is free. |
 | Log repeats `waiting for a usable IPv4 address for codecontainer` | The gateway is not on the same Docker network as CodeContainer or Docker DNS is not resolving. `docker exec agent-sandbox-port-forward getent ahostsv4 codecontainer`; check both services’ `codecontainer-local` attachment. |
+| Log says `refusing upstream ... address belongs to the gateway itself` | `UPSTREAM_HOST` resolved to the gateway’s own `LAN_IP` or `codecontainer-local` address; check Docker network aliases and `.env` `UPSTREAM_HOST`. |
+| `nft` errors with `No such file or directory` | Required nftables kernel modules are not loaded. On the host: `modprobe nf_tables nft_nat nft_masq nft_ct` (usually already loaded by Docker). |
 | Health is `unhealthy` | `docker exec agent-sandbox-port-forward /usr/local/bin/healthcheck.sh; echo $?`; check `cat /proc/sys/net/ipv4/ip_forward`, `ip -4 -o addr show`, `nft list table ip agent_sandbox`. |
 | A LAN port says connection refused | Nothing in CodeContainer is listening on that port, or it is bound to `127.0.0.1`. Test from another container on `codecontainer-local` (`code-relay` or the gateway: `wget -qO- http://codecontainer:<port>/`). |
 | SSH/SFTP refused | sshd not running in CodeContainer or no authorized key; check `docker exec codecontainer ss -ltn 'sport = :22'`. |
@@ -277,18 +345,20 @@ docker compose down
 ```
 
 This removes only this container and its network endpoints. No host rules,
-CodeContainer settings, or other containers are touched. The image
-`agent-sandbox-port-forward:local` remains until removed with `docker image rm`.
+CodeContainer settings, or other containers are touched. The pulled/built
+image remains until removed with
+`docker image rm ghcr.io/shadyhippo/agent-sandbox-port-forward:latest`.
 
 ## Repository layout
 
 ```text
-compose.yaml       # standalone stack; external br0 + codecontainer-local
-Dockerfile         # alpine:3.22 + nftables
-entrypoint.sh      # reconcile loop + nftables ruleset
+compose.yaml       # standalone stack; ghcr image + optional local build
+Dockerfile         # alpine:3.22.2 + nftables, iproute2, musl-utils
+entrypoint.sh      # reconcile loop + atomic nftables ruleset, fail closed
 healthcheck.sh     # Docker HEALTHCHECK
 tests/smoke.sh     # LAN-side checks for Strata, T3, SSH, extra ports
 .env.example       # optional overrides
+LICENSE            # MIT
 t3.json, favicon.svg
 ```
 
@@ -302,13 +372,16 @@ Local checks that were run:
   external networks and no default project network; `LAN_IP` interpolation
   updates both the environment and `ipv4_address`.
 - The image built successfully with `buildah bud --isolation chroot`
-  (`alpine:3.22`, nftables 1.1.3).
+  (`alpine:3.22.2`, nftables 1.1.3, iproute2, musl-utils).
 - The entrypoint was run inside a fresh user+network namespace with a matching
   two-interface setup (`192.168.0.25/24` + `172.28.0.3/16`) and
-  `codecontainer` in `/etc/hosts`. It programmed the nftables table, passed the
+  `codecontainer` in `/etc/hosts`. It programmed the interface-scoped nftables
+  table (including the input drop chain) with an atomic replace, passed the
   healthcheck, followed an upstream IP change (`172.28.0.2` → `172.28.0.9`),
-  re-created the table after an external delete, and exited promptly on
-  `SIGTERM`.
+  removed the table fail-closed when the upstream resolved to the gateway’s
+  own address, re-created the table after an external delete, rejected
+  `RECONCILE_INTERVAL=00`, and exited promptly on `SIGTERM`.
 - Not tested here: actual packet forwarding through Docker/ipvlan and
-  MASQUERADE end to end, and the real LAN services. Use the verification
-  section on the host/LAN.
+  MASQUERADE end to end, UDP/ICMP end-to-end (the bundled smoke test covers
+  TCP/HTTP and SSH), and the real LAN services. Use the verification section
+  on the host/LAN.
